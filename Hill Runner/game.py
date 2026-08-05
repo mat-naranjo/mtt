@@ -1,6 +1,9 @@
 import pygame
 import math
 import random
+import os
+import time
+from collections import deque
 
 # ── Configuración ─────────────────────────────────────────────────────────────
 WIDTH, HEIGHT = 960, 540
@@ -28,10 +31,47 @@ WHEELBASE = 72
 WHEEL_RADIUS = 18
 CHASSIS_H = 24          # distancia vertical chasis → eje de ruedas
 SUSPENSION_MAX = 14     # despegue si la rueda se separa más de esto del suelo
-LAND_DAMAGE_VY = 7.0
+# Daño por caída: solo caídas realmente fuertes castigan; las suaves son gratis.
+LAND_DAMAGE_VY = 10.5   # velocidad vertical de impacto (px/frame) a partir de la cual hay daño
+NECK_SNAP_DIFF = 100    # ángulo de aterrizaje casi invertido que rompe el cuello
+NECK_SNAP_VY = 10.0     # ...y solo si además el impacto es fuerte
+MAX_LAND_DMG = 40       # tope de daño por caída para que nunca mate de un golpe
 FLIP_BONUS = 1000
 JUMP_POWER = -6.0       # fuerza del salto (negativa = hacia arriba)
 JUMP_FUEL_COST = 2.0    # combustible consumido por salto
+
+# ── Niveles y estrellas ───────────────────────────────────────────────────────
+TIEMPO_NIVEL = 30        # segundos que hay que sobrevivir por nivel
+NUM_ESTRELLAS = 3
+POS_ESTRELLAS = [700, 3200, 6200]   # posición X de cada estrella al iniciar el nivel
+ALTURA_ESTRELLA = 72     # altura sobre el suelo a la que flotan
+TIEMPO_TRANSICION = 2    # segundos de pantalla "¡Nivel superado!"
+
+# Dificultad creciente en cada nivel: más rocas, más relieve y algo más de
+# gravedad/consumo, pero siempre con pendientes que se puedan subir.
+NIVELES = [
+    {"nombre": "Colinas Verdes",   "big": 1.00, "rough": 1.00, "roca": 14, "fase": 5.7,
+     "gasto": 0.012, "grav": 0.34, "max": 13.0},
+    {"nombre": "Montaña Rocosa",   "big": 1.10, "rough": 1.05, "roca": 26, "fase": 13.5,
+     "gasto": 0.014, "grav": 0.35, "max": 13.5},
+    {"nombre": "Cumbres Salvajes", "big": 1.20, "rough": 1.10, "roca": 40, "fase": 21.3,
+     "gasto": 0.016, "grav": 0.36, "max": 14.0},
+]
+
+# Parámetros del nivel actual (se recalculan en iniciar_nivel)
+nivel = 1
+nivel_big = 1.0
+nivel_rough = 1.0
+nivel_fase = 0.0
+nivel_roca = 14
+nivel_gasto = 0.012
+nivel_grav = 0.34
+nivel_max = 13.0
+nivel_consumo = 1.0
+
+# Generación dinámica: radio alrededor del jugador
+GEN_RADIUS = 5000       # distancia a la que se generan objetos
+CLEANUP_MARGIN = 2000   # distancia más allá de la que se eliminan objetos lejanos
 
 # ── Inicialización ────────────────────────────────────────────────────────────
 pygame.init()
@@ -43,6 +83,19 @@ font_s = pygame.font.SysFont("Arial", 22)
 font_m = pygame.font.SysFont("Arial", 28, bold=True)
 font_l = pygame.font.SysFont("Arial", 48, bold=True)
 font_title = pygame.font.SysFont("Arial", 64, bold=True)
+
+
+def crear_cielo_prefabricado():
+    """Genera el gradiente del cielo una sola vez como Surface."""
+    surf = pygame.Surface((WIDTH, HEIGHT))
+    for y in range(HEIGHT):
+        t = y / HEIGHT
+        col = tuple(int(SKY_TOP[i] + (SKY_BOTTOM[i] - SKY_TOP[i]) * t) for i in range(3))
+        pygame.draw.line(surf, col, (0, y), (WIDTH, y))
+    return surf
+
+
+CIELO_SUPERFICIE = crear_cielo_prefabricado()
 
 
 # ── Assets procedurales ───────────────────────────────────────────────────────
@@ -94,15 +147,20 @@ TEXTURA_CHASIS = crear_chasis()
 
 # ── Terreno ───────────────────────────────────────────────────────────────────
 def altura_terreno(x):
-    """Altura Y del suelo en coordenada X del mundo."""
-    y = 480.0
-    y += math.sin(x * 0.0020) * 90
-    y += math.sin(x * 0.0055 + 1.0) * 50
-    y += math.sin(x * 0.011 + 0.4) * 28
-    y += math.sin(x * 0.0028 + 2.5) * 55
-    y += max(0, math.sin(x * 0.0012 + 1.8) ** 2) * 65
-    y += math.sin(x * 0.035) * 3
-    # Zona de salida plana (como HCR)
+    """Altura Y del suelo en coordenada X del mundo (según el nivel actual)."""
+    b, r, f = nivel_big, nivel_rough, nivel_fase
+    # Relieve del nivel
+    base = (math.sin(x * 0.0020 + f) * 85 * b
+            + math.sin(x * 0.0055 + 1.0) * 45 * b
+            + math.sin(x * 0.011 + 0.4) * 22 * r
+            + math.sin(x * 0.0028 + 2.5) * 50 * b
+            + max(0, math.sin(x * 0.0012 + 1.8 + f)) ** 2 * 55 * b
+            + math.sin(x * 0.035) * 3 * r)
+    # Zona de salida: pista plana larga que permite coger velocidad antes de
+    # que el relieve se funda, así el arranque nunca cae en una pared imposible.
+    k = min(1.0, max(0.0, (x - 350) / 1000))
+    y = 480.0 + base * k
+    # Rampa plana inicial (como HCR)
     if x < 200:
         y -= (200 - x) * 0.18
     return y
@@ -147,8 +205,15 @@ class Particle:
 
 
 # ── Coleccionables ────────────────────────────────────────────────────────────
+_obj_id_counter = 0
+
 class Objeto:
+    __slots__ = ("id", "tipo", "mx", "my", "activo", "rot", "bob")
+
     def __init__(self, tipo, mx):
+        global _obj_id_counter
+        self.id = _obj_id_counter
+        _obj_id_counter += 1
         self.tipo = tipo
         self.mx = mx
         self.my = altura_terreno(mx)
@@ -159,7 +224,8 @@ class Objeto:
     def update(self, car, parts):
         if not self.activo:
             return
-        if math.hypot(self.mx - car.x, (self.my - 22) - car.y) < 48:
+        radio = 58 if self.tipo == "estrella" else 48
+        if math.hypot(self.mx - car.x, self.my - car.y) < radio:
             self.activo = False
             if self.tipo == "gas":
                 car.fuel = min(100, car.fuel + 35)
@@ -181,6 +247,13 @@ class Objeto:
                 parts += [Particle(self.mx, self.my - 20,
                                    random.uniform(-3, 3), random.uniform(-5, -2),
                                    (255, 220, 50), 22, 3, 0.05) for _ in range(6)]
+            elif self.tipo == "estrella":
+                car.estrellas += 1
+                car.score += 500
+                car.msg(f"¡ESTRELLA {car.estrellas}/{NUM_ESTRELLAS}!", 55)
+                parts += [Particle(self.mx, self.my,
+                                   random.uniform(-3, 3), random.uniform(-4, -1),
+                                   (255, 220, 60), 26, 4, 0.06) for _ in range(14)]
 
     def draw(self, surf, cx, cy, t):
         if not self.activo:
@@ -207,6 +280,21 @@ class Objeto:
             pygame.draw.ellipse(surf, (255, 200, 0), (px - w / 2, cy2 - 11, w, 22))
             if sc > 0.4 and w > 10:
                 surf.blit(font_xs.render("$", True, (180, 120, 0)), (px - 4, cy2 - 8))
+        elif self.tipo == "estrella":
+            dibujar_estrella(surf, px, py + bob, 13, t, self.rot)
+
+
+def dibujar_estrella(surf, cx, cy, radio_ext, t=0, rot=0,
+                     color=(255, 215, 40), borde=(200, 150, 0)):
+    """Estrella de 5 puntas centrada en (cx, cy) con un pulso suave."""
+    r = radio_ext * (1 + 0.08 * math.sin(t * 0.08 + rot))
+    pts = []
+    for i in range(10):
+        a = math.radians(i * 36 - 90 + rot)
+        rr = r if i % 2 == 0 else r * 0.45
+        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+    pygame.draw.polygon(surf, color, pts)
+    pygame.draw.polygon(surf, borde, pts, 2)
 
 
 # ── Vehículo ─────────────────────────────────────────────────────────────────
@@ -233,6 +321,7 @@ class Car:
         self.score = 0
         self.dist_m = 0
         self.coins = 0
+        self.estrellas = 0
         self.flip_accum = 0.0
         self.message = ""
         self.msg_timer = 0
@@ -317,15 +406,20 @@ class Car:
         self.air_time = 0
 
     def _jump(self, parts):
-        """Realiza un salto hacia arriba desde el suelo."""
+        """Realiza un salto hacia arriba desde el suelo, manteniendo el momento horizontal."""
         self.airborne = True
         rad = math.radians(self.angle)
-        self.vx = self.speed * math.cos(rad)
-        self.vy = JUMP_POWER
+        slope = math.radians(self._slope_angle())
+        # Mantener la velocidad horizontal según la pendiente
+        self.vx = self.speed * math.cos(slope)
+        # Salto vertical: combina la fuerza base con una parte de la velocidad actual
+        speed_bonus = min(abs(self.speed) * 0.3, 2.0)  # bonus pequeño por velocidad
+        self.vy = JUMP_POWER - speed_bonus
+        # Rotación inicial suave según la velocidad
         self.spin = 0.0
         self.flip_accum = 0.0
         self.air_time = 0
-        self.fuel = max(0, self.fuel - JUMP_FUEL_COST)
+        self.fuel = max(0, self.fuel - JUMP_FUEL_COST * nivel_consumo)
         # Polvo en las ruedas
         for wx, wy in ((self.rwx, self.rwy), (self.fwx, self.fwy)):
             parts += [Particle(wx, wy,
@@ -337,22 +431,31 @@ class Car:
         self.rwy = altura_rueda(self.rwx)
         slope = math.radians(self._slope_angle())
         diff = abs(self._norm_angle(self.angle - math.degrees(slope)))
+        impact = self.vy  # velocidad vertical del impacto (positiva = hacia abajo)
 
-        if diff > 70:
+        # Aterrizaje catastrófico: casi invertido Y con una caída fuerte
+        if diff > NECK_SNAP_DIFF and impact > NECK_SNAP_VY:
             self.hp = 0
             self.msg("¡CUELLO ROTO!", 999)
         else:
-            if self.vy > LAND_DAMAGE_VY:
-                dmg = int((self.vy - 5) * 4)
+            # Daño proporcional: las caídas suaves son gratis, solo las fuertes castigan
+            if impact > LAND_DAMAGE_VY:
+                dmg = (impact - LAND_DAMAGE_VY) * 1.5
+                dmg *= 1.0 + diff / 400.0   # aterrizar torcido empeora el golpe
+                dmg = min(MAX_LAND_DMG, int(dmg))
                 self.hp -= dmg
                 self.shake = min(14, dmg)
                 if dmg > 8:
                     self.msg("¡Aterrizaje duro!", 40)
+                elif dmg > 0:
+                    self.msg("¡Cae con cuidado!", 25)
+            elif self.air_time > 45:
+                self.msg("¡Buen aterrizaje!", 25)
 
         self.airborne = False
         self.spin = 0.0
         self.speed = self.vx * math.cos(slope) + self.vy * math.sin(slope)
-        self.speed = max(-MAX_REVERSE, min(self.speed, MAX_SPEED))
+        self.speed = max(-MAX_REVERSE, min(self.speed, nivel_max))
         self._snap_wheels()
         mid = (self.fwy + self.rwy) / 2
         parts += [Particle(self.x, mid + WHEEL_RADIUS,
@@ -365,7 +468,7 @@ class Car:
         else:
             self._update_air(gas, brake, parts)
 
-        self.fuel -= 0.012
+        self.fuel -= nivel_gasto
         if self.msg_timer > 0:
             self.msg_timer -= 1
         if self.shake > 0:
@@ -394,12 +497,12 @@ class Car:
         slope_rad = math.radians(slope_deg)
 
         # Gravedad: acelera cuesta abajo en sentido de marcha
-        self.speed += GRAVITY * math.sin(slope_rad)
+        self.speed += nivel_grav * math.sin(slope_rad)
 
         if gas and self.fuel > 0:
             grip = max(0.35, 1.0 - abs(slope_deg) / 80)
             self.speed += ENGINE_FORCE * grip
-            self.fuel -= 0.055
+            self.fuel -= 0.055 * nivel_consumo
             self.exhaust = 3
         if brake:
             if self.speed > 0.3:
@@ -408,10 +511,10 @@ class Car:
                 self.speed += BRAKE_FORCE * 0.5
             else:
                 self.speed = 0.0
-            self.fuel -= 0.015
+            self.fuel -= 0.015 * nivel_consumo
 
         self.speed *= ENGINE_DRAG if gas else ROLLING_FRICTION
-        self.speed = max(-MAX_REVERSE, min(self.speed, MAX_SPEED))
+        self.speed = max(-MAX_REVERSE, min(self.speed, nivel_max))
 
         self.x += self.speed * math.cos(slope_rad)
         self._snap_wheels()
@@ -437,17 +540,21 @@ class Car:
                 (160, 140, 100), 16, 3))
 
     def _update_air(self, gas, brake, parts):
-        self.vy += GRAVITY
+        # Gravedad con pequeño boost al inicio del salto para sensación "snappy"
+        gravity_mult = 0.6 if self.air_time < 8 else 1.0
+        self.vy += nivel_grav * gravity_mult
         self.x += self.vx
         self.y += self.vy
         self.air_time += 1
+        # Fricción horizontal mínima en el aire
+        self.vx *= 0.998
 
         if gas:
             self.spin -= AIR_ROT_SPEED
-            self.fuel -= 0.035
+            self.fuel -= 0.035 * nivel_consumo
         elif brake:
             self.spin += AIR_ROT_SPEED
-            self.fuel -= 0.015
+            self.fuel -= 0.015 * nivel_consumo
         else:
             self.spin *= 0.90
 
@@ -517,24 +624,46 @@ class Car:
         surf.blit(body, body.get_rect(center=(px, py - 10)))
 
 
-# ── Mundo ─────────────────────────────────────────────────────────────────────
-def generar_objetos():
-    objs, x = [], 500
-    while x < 30000:
-        x += random.randint(280, 480)
-        objs.append(Objeto(random.choices(["gas", "roca", "moneda"], [22, 14, 64])[0],
-                           x + random.randint(-40, 40)))
-        if random.random() < 0.28:
-            objs.append(Objeto("moneda", x + random.randint(40, 90)))
+# ── Mundo (generación dinámica) ───────────────────────────────────────────────
+def _generar_objeto_en(x_base):
+    """Genera uno o dos objetos alrededor de x_base (más rocas en niveles altos)."""
+    objs = []
+    objs.append(Objeto(random.choices(["gas", "roca", "moneda"], [22, nivel_roca, 64])[0],
+                       x_base + random.randint(-40, 40)))
+    if random.random() < 0.28:
+        objs.append(Objeto("moneda", x_base + random.randint(40, 90)))
     return objs
 
 
-def generar_decoraciones():
-    dec = []
-    for x in range(200, 32000, 200):
-        dec.append({"tipo": random.choice(["arbol", "arbol", "arbol", "roca", "poste"]),
-                    "x": x + random.randint(-70, 70)})
-    return dec
+def _generar_decoracion_en(x_base):
+    """Genera una decoración en x_base."""
+    return {"tipo": random.choice(["arbol", "arbol", "arbol", "roca", "poste"]),
+            "x": x_base + random.randint(-70, 70)}
+
+
+class GeneradorMundo:
+    """Genera objetos y decoraciones dinámicamente alrededor del jugador."""
+    __slots__ = ("_ultima_x_obj", "_ultima_x_dec")
+
+    def __init__(self):
+        self._ultima_x_obj = 500.0
+        self._ultima_x_dec = 200.0
+
+    def actualizar(self, player_x, objs, decs):
+        """Genera contenido nuevo y elimina el que queda muy lejos."""
+        fin = player_x + GEN_RADIUS
+        # Objetos
+        while self._ultima_x_obj < fin:
+            self._ultima_x_obj += random.randint(280, 480)
+            objs.extend(_generar_objeto_en(self._ultima_x_obj))
+        # Decoraciones
+        while self._ultima_x_dec < fin:
+            self._ultima_x_dec += 200
+            decs.append(_generar_decoracion_en(self._ultima_x_dec))
+        # Limpiar objetos lejanos
+        limpieza = player_x - CLEANUP_MARGIN
+        objs[:] = [o for o in objs if o.mx > limpieza]
+        decs[:] = [d for d in decs if d["x"] > limpieza]
 
 
 NUBES = [(random.randint(0, 4000), random.randint(50, 150), random.randint(45, 85))
@@ -543,10 +672,7 @@ NUBES = [(random.randint(0, 4000), random.randint(50, 150), random.randint(45, 8
 
 # ── Render ────────────────────────────────────────────────────────────────────
 def dibujar_cielo(surf, cx, cy):
-    for y in range(HEIGHT):
-        t = y / HEIGHT
-        col = tuple(int(SKY_TOP[i] + (SKY_BOTTOM[i] - SKY_TOP[i]) * t) for i in range(3))
-        pygame.draw.line(surf, col, (0, y), (WIDTH, y))
+    surf.blit(CIELO_SUPERFICIE, (0, 0))
     pygame.draw.circle(surf, (255, 240, 100), (WIDTH - 90, 75), 32)
     pygame.draw.circle(surf, (255, 255, 190), (WIDTH - 90, 75), 24)
     for nx, ny, nw in NUBES:
@@ -614,12 +740,38 @@ def dibujar_hud(surf, car, game_over):
     panel.fill((0, 0, 0, 110))
     surf.blit(panel, (0, 0))
 
-    dist = font_m.render(f"{car.dist_m} m", True, (255, 255, 255))
-    surf.blit(dist, (WIDTH // 2 - dist.get_width() // 2, 10))
+    # Nivel actual
+    cfg = NIVELES[nivel - 1]
+    lv = font_s.render(f"NIVEL {nivel}  ·  {cfg['nombre']}", True, (255, 255, 255))
+    surf.blit(lv, (12, 13))
 
-    pygame.draw.circle(surf, (255, 200, 0), (WIDTH - 78, 25), 11)
-    surf.blit(font_m.render(f"  {car.coins}", True, (255, 220, 50)), (WIDTH - 63, 11))
+    # Estrellas
+    for i in range(NUM_ESTRELLAS):
+        sx = WIDTH - 178 + i * 28
+        if i < car.estrellas:
+            dibujar_estrella(surf, sx, 26, 10, frame)
+        else:
+            dibujar_estrella(surf, sx, 26, 10, 0, color=(50, 50, 55), borde=(95, 95, 100))
 
+    # Monedas
+    pygame.draw.circle(surf, (255, 200, 0), (WIDTH - 44, 26), 11)
+    surf.blit(font_m.render(f" {car.coins}", True, (255, 220, 50)), (WIDTH - 30, 11))
+
+    # Barra de tiempo del nivel
+    bar_w = 180
+    bx = WIDTH // 2 - bar_w // 2
+    frac = min(1.0, tiempo_nivel / (TIEMPO_NIVEL * FPS))
+    pygame.draw.rect(surf, (30, 30, 30), (bx, 8, bar_w, 16), border_radius=3)
+    tc = (0, 200, 80) if frac < 1 else (255, 215, 40)
+    pygame.draw.rect(surf, tc, (bx + 2, 10, max(2, int((bar_w - 4) * frac)), 12), border_radius=2)
+    tl = font_xs.render(f"TIEMPO {int(min(TIEMPO_NIVEL, tiempo_nivel / FPS))}/{TIEMPO_NIVEL}s",
+                        True, (255, 255, 255))
+    surf.blit(tl, (WIDTH // 2 - tl.get_width() // 2, 26))
+
+    dist = font_s.render(f"{car.dist_m} m", True, (255, 255, 255))
+    surf.blit(dist, (WIDTH // 2 - dist.get_width() // 2, 42))
+
+    # Velocidad
     mx = WIDTH - 170
     vel = math.hypot(car.vx, car.vy) if car.airborne else abs(car.speed)
     vkm = int(vel * 11)
@@ -630,7 +782,7 @@ def dibujar_hud(surf, car, game_over):
 
     for i, (label, val, col_fn) in enumerate([
         ("GAS", car.fuel, lambda v: (0, 200, 70) if v > 30 else (255, 180, 0) if v > 12 else (220, 50, 50)),
-        ("HP", car.hp, lambda v: (0, 200, 60) if v > 40 else (255, 80, 50)),
+        ("HP", car.hp, lambda v: (0, 200, 60) if v > 60 else (255, 200, 0) if v > 30 else (255, 80, 50)),
     ]):
         y = 80 + i * 24
         pygame.draw.rect(surf, (30, 30, 30), (mx, y, 155, 16), border_radius=3)
@@ -673,12 +825,44 @@ def dibujar_hud(surf, car, game_over):
                   (WIDTH // 2 - font_m.render(car.message, True, (255, 200, 100)).get_width() // 2,
                    HEIGHT // 2 - 18))
         st = font_s.render(
-            f"Distancia: {car.dist_m} m   Monedas: {car.coins}   Puntos: {car.score}",
+            f"Nivel {nivel}   Distancia: {car.dist_m} m   Monedas: {car.coins}   Estrellas: {car.estrellas}/3",
             True, (215, 215, 215))
         surf.blit(st, (WIDTH // 2 - st.get_width() // 2, HEIGHT // 2 + 22))
-        surf.blit(font_s.render("R = reiniciar   ESC = salir", True, (175, 175, 175)),
-                  (WIDTH // 2 - font_s.render("R = reiniciar   ESC = salir", True, (175, 175, 175)).get_width() // 2,
+        surf.blit(font_s.render("R = reintentar nivel   ESC = menú", True, (175, 175, 175)),
+                  (WIDTH // 2 - font_s.render("R = reintentar nivel   ESC = menú", True, (175, 175, 175)).get_width() // 2,
                    HEIGHT // 2 + 58))
+
+
+def dibujar_overlay_transicion(surf):
+    ov = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    ov.fill((0, 0, 0, 165))
+    surf.blit(ov, (0, 0))
+    ti = font_l.render(f"¡NIVEL {nivel} SUPERADO!", True, (60, 220, 90))
+    surf.blit(ti, (WIDTH // 2 - ti.get_width() // 2, HEIGHT // 2 - 90))
+    for i in range(NUM_ESTRELLAS):
+        sx = WIDTH // 2 - 70 + i * 70
+        dibujar_estrella(surf, sx, HEIGHT // 2 - 20, 26, frame)
+    if nivel < 3:
+        nxt = font_s.render(f"Siguiente: NIVEL {nivel + 1} · {NIVELES[nivel]['nombre']}",
+                            True, (235, 235, 235))
+    else:
+        nxt = font_s.render("¡Último nivel completado!", True, (235, 235, 235))
+    surf.blit(nxt, (WIDTH // 2 - nxt.get_width() // 2, HEIGHT // 2 + 40))
+
+
+def dibujar_overlay_victoria(surf, car):
+    ov = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    ov.fill((0, 0, 0, 190))
+    surf.blit(ov, (0, 0))
+    vi = font_title.render("¡HAS GANADO!", True, (255, 215, 40))
+    surf.blit(vi, (WIDTH // 2 - vi.get_width() // 2, HEIGHT // 2 - 90))
+    for i in range(NUM_ESTRELLAS):
+        sx = WIDTH // 2 - 70 + i * 70
+        dibujar_estrella(surf, sx, HEIGHT // 2 - 10, 26, frame)
+    stats = font_s.render(f"Monedas: {car.coins}   Puntos: {car.score}", True, (235, 235, 235))
+    surf.blit(stats, (WIDTH // 2 - stats.get_width() // 2, HEIGHT // 2 + 40))
+    rp = font_s.render("R = volver a jugar   ESC = menú", True, (175, 175, 175))
+    surf.blit(rp, (WIDTH // 2 - rp.get_width() // 2, HEIGHT // 2 + 78))
 
 
 def dibujar_menu(surf, t):
@@ -688,107 +872,198 @@ def dibujar_menu(surf, t):
     sh = font_title.render("HILL RUNNER", True, (0, 0, 0))
     surf.blit(sh, (WIDTH // 2 - title.get_width() // 2 + 3, 98))
     surf.blit(title, (WIDTH // 2 - title.get_width() // 2, 95))
-    surf.blit(font_m.render("Conduce lo más lejos posible", True, (255, 255, 255)),
-              (WIDTH // 2 - font_m.render("Conduce lo más lejos posible", True, (255, 255, 255)).get_width() // 2, 172))
+    sub = font_m.render("3 niveles · ¡recoge las estrellas y sobrevive!", True, (255, 255, 255))
+    surf.blit(sub, (WIDTH // 2 - sub.get_width() // 2, 168))
     if (t // 30) % 2 == 0:
         s = font_l.render("ESPACIO para jugar", True, (255, 220, 50))
-        surf.blit(s, (WIDTH // 2 - s.get_width() // 2, 265))
+        surf.blit(s, (WIDTH // 2 - s.get_width() // 2, 255))
     for i, line in enumerate([
         "→ / D  =  Acelerar", "← / A  =  Frenar / Inclinar en el aire",
-        "↑ / W  =  Saltar", "Recoge gasolina y monedas — evita las rocas",
+        "↑ / W  =  Saltar",
+        "Objetivo: recoge las 3 estrellas y aguanta 30 segundos sin morir",
+        "Niveles: Colinas Verdes → Montaña Rocosa → Cumbres Salvajes",
     ]):
         txt = font_s.render(line, True, (225, 235, 245))
-        surf.blit(txt, (WIDTH // 2 - txt.get_width() // 2, 340 + i * 32))
+        surf.blit(txt, (WIDTH // 2 - txt.get_width() // 2, 335 + i * 32))
 
 
 # ── Estado del juego ──────────────────────────────────────────────────────────
-def reset():
-    global car, objetos, particles, decoraciones, game_over, cam_x, cam_y
+def nivel_completado():
+    """¿Se ha cumplido la condición para pasar de nivel? (3 estrellas + tiempo)."""
+    return (car.estrellas >= NUM_ESTRELLAS
+            and tiempo_nivel >= TIEMPO_NIVEL * FPS)
+
+
+def iniciar_nivel(n, conservar_monedas=False):
+    """Arranca el nivel n: reinicia el coche, el terreno y coloca las estrellas."""
+    global car, objetos, decoraciones, particles, game_over, cam_x, cam_y, generador
+    global nivel, nivel_big, nivel_rough, nivel_fase, nivel_roca, nivel_gasto
+    global nivel_grav, nivel_max, nivel_consumo, tiempo_nivel, transicion, victoria
+    global monedas_guardadas
+    cfg = NIVELES[n - 1]
+    nivel = n
+    nivel_big = cfg["big"]
+    nivel_rough = cfg["rough"]
+    nivel_fase = cfg["fase"]
+    nivel_roca = cfg["roca"]
+    nivel_gasto = cfg["gasto"]
+    nivel_grav = cfg["grav"]
+    nivel_max = cfg["max"]
+    # El consumo activo apenas cambia entre niveles: la dificultad está en el
+    # terreno y las rocas, no en que la gasolina desaparezca de golpe.
+    nivel_consumo = min(cfg["gasto"] / NIVELES[0]["gasto"], 1.1)
+
+    if not conservar_monedas:
+        monedas_guardadas = 0
+
     car = Car()
-    objetos = generar_objetos()
-    decoraciones = generar_decoraciones()
+    car.coins = monedas_guardadas
+
+    objetos = []
+    for sx in POS_ESTRELLAS:
+        o = Objeto("estrella", sx)
+        o.my = altura_terreno(sx) - ALTURA_ESTRELLA
+        objetos.append(o)
+
+    decoraciones = []
+    generador = GeneradorMundo()
+    generador.actualizar(0, objetos, decoraciones)
     particles = []
     game_over = False
+    transicion = False
+    victoria = False
     cam_x = cam_y = 0.0
+    tiempo_nivel = 0
+    pygame.display.set_caption(f"Hill Runner — Nivel {nivel}")
 
 
 car = Car()
-objetos = generar_objetos()
-decoraciones = generar_decoraciones()
+objetos = []
+decoraciones = []
+generador = GeneradorMundo()
+generador.actualizar(0, objetos, decoraciones)
 particles = []
 game_over = False
 in_menu = True
+transicion = False
+victoria = False
 running = True
 cam_x = cam_y = 0.0
 frame = 0
+tiempo_nivel = 0
+tiempo_transicion = 0
+monedas_guardadas = 0
+
 
 # ── Bucle principal ───────────────────────────────────────────────────────────
-while running:
-    clock.tick(FPS)
-    frame += 1
+def main(segundos_prueba=0):
+    global running, in_menu, game_over, transicion, victoria, frame
+    global cam_x, cam_y, tiempo_nivel, tiempo_transicion, monedas_guardadas
+    global particles
 
-    for ev in pygame.event.get():
-        if ev.type == pygame.QUIT:
-            running = False
-        elif ev.type == pygame.KEYDOWN:
-            if ev.key in (pygame.K_q, pygame.K_ESCAPE):
-                if in_menu or game_over:
-                    running = False
+    if segundos_prueba:
+        # Modo de prueba headless: entra directo al nivel 1 para ejercitar la física
+        in_menu = False
+        iniciar_nivel(1)
+
+    tope = time.time() + segundos_prueba if segundos_prueba else None
+
+    while running and (tope is None or time.time() < tope):
+        clock.tick(FPS)
+        frame += 1
+
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                running = False
+            elif ev.type == pygame.KEYDOWN:
+                if ev.key in (pygame.K_q, pygame.K_ESCAPE):
+                    if in_menu:
+                        running = False
+                    else:
+                        in_menu = True
+                        pygame.display.set_caption("Hill Runner — Menú")
+                elif ev.key == pygame.K_SPACE and in_menu:
+                    in_menu = False
+                    iniciar_nivel(1)
+                elif ev.key == pygame.K_r and game_over:
+                    iniciar_nivel(nivel, conservar_monedas=True)
+                elif ev.key == pygame.K_r and victoria:
+                    iniciar_nivel(1)
+
+        if in_menu:
+            dibujar_menu(screen, frame)
+            pygame.display.flip()
+            continue
+
+        keys = pygame.key.get_pressed()
+        gas = keys[pygame.K_RIGHT] or keys[pygame.K_d]
+        brake = keys[pygame.K_LEFT] or keys[pygame.K_a]
+        jump = keys[pygame.K_UP] or keys[pygame.K_w]
+
+        if not game_over and not transicion and not victoria:
+            tiempo_nivel += 1
+            new_parts = []
+            car.update(gas, brake, jump, new_parts)
+            for obj in objetos:
+                obj.update(car, new_parts)
+            particles.extend(new_parts)
+            for p in particles:
+                p.update()
+            particles = [p for p in particles if p.life > 0]
+            generador.actualizar(car.x, objetos, decoraciones)
+
+            if car.fuel <= 0 or car.hp <= 0:
+                game_over = True
+                if car.hp <= 0 and "CUELLO" not in car.message:
+                    car.msg("¡DESTRUIDO!", 999)
+                elif car.fuel <= 0:
+                    car.msg("¡SIN GASOLINA!", 999)
+
+            # ¿Nivel completado? → 3 estrellas Y sobrevivir los segundos requeridos
+            if nivel_completado():
+                transicion = True
+                tiempo_transicion = 0
+                monedas_guardadas = car.coins
+
+        if transicion:
+            tiempo_transicion += 1
+            if tiempo_transicion >= TIEMPO_TRANSICION * FPS:
+                if nivel < len(NIVELES):
+                    iniciar_nivel(nivel + 1, conservar_monedas=True)
                 else:
-                    in_menu = True
-            if ev.key == pygame.K_SPACE and in_menu:
-                in_menu = False
-                reset()
-            if ev.key == pygame.K_r and game_over:
-                in_menu = False
-                reset()
+                    victoria = True
+                    transicion = False
 
-    if in_menu:
-        dibujar_menu(screen, frame)
-        pygame.display.flip()
-        continue
+        # Cámara suave
+        tx = car.x - WIDTH * 0.30
+        ty = car.y - HEIGHT * 0.60
+        cam_x += (tx - cam_x) * 0.10
+        cam_y += (ty - cam_y) * 0.07
+        sx = random.randint(-car.shake, car.shake) if car.shake else 0
+        sy = random.randint(-car.shake // 2, car.shake // 2) if car.shake else 0
+        cx, cy = cam_x + sx, cam_y + sy
 
-    keys = pygame.key.get_pressed()
-    gas = keys[pygame.K_RIGHT] or keys[pygame.K_d]
-    brake = keys[pygame.K_LEFT] or keys[pygame.K_a]
-    jump = keys[pygame.K_UP] or keys[pygame.K_w]   # <-- NUEVO: salto
-
-    if not game_over:
-        new_parts = []
-        car.update(gas, brake, jump, new_parts)   # <-- se pasa jump
+        dibujar_cielo(screen, cx, cy)
+        dibujar_montanas(screen, cx, cy)
+        dibujar_terreno(screen, cx, cy)
+        dibujar_decoraciones(screen, cx, cy, decoraciones)
         for obj in objetos:
-            obj.update(car, new_parts)
-        particles.extend(new_parts)
-        for p in particles[:]:
-            p.update()
-            if p.life <= 0:
-                particles.remove(p)
-        if car.fuel <= 0 or car.hp <= 0:
-            game_over = True
-            if car.hp <= 0 and "CUELLO" not in car.message:
-                car.msg("¡DESTRUIDO!", 999)
-            elif car.fuel <= 0:
-                car.msg("¡SIN GASOLINA!", 999)
+            obj.draw(screen, cx, cy, frame)
+        for p in particles:
+            p.draw(screen, cx, cy)
+        car.draw(screen, cx, cy)
+        dibujar_hud(screen, car, game_over)
+        if transicion:
+            dibujar_overlay_transicion(screen)
+        if victoria:
+            dibujar_overlay_victoria(screen, car)
+        pygame.display.flip()
 
-    # Cámara suave
-    tx = car.x - WIDTH * 0.30
-    ty = car.y - HEIGHT * 0.60
-    cam_x += (tx - cam_x) * 0.10
-    cam_y += (ty - cam_y) * 0.07
-    sx = random.randint(-car.shake, car.shake) if car.shake else 0
-    sy = random.randint(-car.shake // 2, car.shake // 2) if car.shake else 0
-    cx, cy = cam_x + sx, cam_y + sy
+    pygame.quit()
 
-    dibujar_cielo(screen, cx, cy)
-    dibujar_montanas(screen, cx, cy)
-    dibujar_terreno(screen, cx, cy)
-    dibujar_decoraciones(screen, cx, cy, decoraciones)
-    for obj in objetos:
-        obj.draw(screen, cx, cy, frame)
-    for p in particles:
-        p.draw(screen, cx, cy)
-    car.draw(screen, cx, cy)
-    dibujar_hud(screen, car, game_over)
-    pygame.display.flip()
 
-pygame.quit()
+if __name__ == "__main__":
+    if os.environ.get("HILLRUNNER_SIM"):
+        main(segundos_prueba=5)
+    else:
+        main()
